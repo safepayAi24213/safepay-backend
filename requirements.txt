@@ -1,0 +1,40 @@
+# --- Web framework ---
+fastapi==0.128.8
+uvicorn[standard]==0.39.0
+pydantic==2.13.4
+pydantic-settings==2.6.1
+python-multipart==0.0.20
+python-dotenv==1.0.1
+
+# --- Database ---
+SQLAlchemy==2.0.36
+alembic==1.14.0
+psycopg2-binary==2.9.10   # PostgreSQL driver
+# Use sqlite for local dev — SQLAlchemy ships an SQLite dialect, no extra install needed
+
+# --- Auth & security ---
+python-jose[cryptography]==3.3.0   # JWT
+passlib[bcrypt]==1.7.4              # password hashing
+
+# --- HTTP / external integrations ---
+httpx==0.28.1
+tenacity==9.0.0   # retry logic for MoMo / Airtel API calls
+
+# --- ML / risk scoring ---
+scikit-learn==1.5.2
+pandas==2.2.3
+numpy==2.1.3
+joblib==1.4.2
+
+# --- Caching / pub-sub (for low-bandwidth queueing + alert fan-out) ---
+redis==5.2.1
+
+# --- Background jobs (optional, for retraining + alert delivery) ---
+# celery==5.4.0
+
+# --- Dev / test ---
+pytest==8.3.4
+pytest-asyncio==0.25.0
+httpx==0.28.1     # also serves as the AsyncClient for tests
+ruff==0.8.4
+websockets>=12

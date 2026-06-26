@@ -1,0 +1,33 @@
+# ── Secrets (NEVER commit) ──────────────────────────────
+.env
+.env.*
+!.env.example
+
+# ── Python ──────────────────────────────────────────────
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# ── Local data / artifacts ──────────────────────────────
+*.db
+*.db.*
+*.sqlite3
+*.bak
+*.bak.*
+
+# user-uploaded KYC documents (PII) — never commit
+uploads/
+
+# generated synthetic datasets
+scripts/data/
+
+# ── OS / editor ─────────────────────────────────────────
+.DS_Store
+.idea/
+.vscode/
