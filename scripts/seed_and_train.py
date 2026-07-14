@@ -108,15 +108,19 @@ def _rand_name(rng: random.Random) -> str:
 
 # ---------------------------------------------------------------------------
 # Feature vector — MUST stay in sync with ml_scorer._features()
+# and app/services/training.py:build_real_rows.
 #   [amount, amount_ratio, num_transactions, is_new_recipient,
-#    flagged_count, blocked_count]
+#    flagged_count, blocked_count, is_night, max_amount_ratio]
 # Computed from PRE-transaction profile state.
 # ---------------------------------------------------------------------------
 def features_from_state(
     *, amount: float, avg_amount: float, num_transactions: int,
     is_new_recipient: bool, flagged_count: int, blocked_count: int,
+    hour: int = 12, max_amount: float = 0.0,
 ) -> list[float]:
     amount_ratio = amount / avg_amount if avg_amount > 0 else 0.0
+    is_night = 1.0 if 0 <= hour <= 5 else 0.0
+    max_amount_ratio = amount / max_amount if max_amount > 0 else 1.0
     return [
         amount,
         amount_ratio,
@@ -124,6 +128,8 @@ def features_from_state(
         1.0 if is_new_recipient else 0.0,
         float(flagged_count),
         float(blocked_count),
+        is_night,
+        max_amount_ratio,
     ]
 
 
@@ -287,6 +293,8 @@ def generate(
                 is_new_recipient=is_new_recipient,
                 flagged_count=st_flagged,
                 blocked_count=st_blocked,
+                hour=ts.hour,
+                max_amount=st_max,
             )
             label = 1 if is_fraud else 0
             feature_rows.append(
@@ -390,7 +398,7 @@ def persist(db, users, transactions, profiles, batch: int = 2000) -> None:
 
 CSV_HEADER = [
     "amount", "amount_ratio", "num_transactions", "is_new_recipient",
-    "flagged_count", "blocked_count", "label",
+    "flagged_count", "blocked_count", "is_night", "max_amount_ratio", "label",
     "user_id", "source", "kind", "hour",
 ]
 
@@ -407,18 +415,20 @@ def write_csv(rows: list[list], path: Path) -> None:
 def train(rows: list[list], model_path: Path) -> None:
     try:
         import numpy as np
-        from sklearn.linear_model import LogisticRegression
+        from sklearn.ensemble import GradientBoostingClassifier
         from sklearn.metrics import classification_report, roc_auc_score
         from sklearn.model_selection import train_test_split
         from sklearn.pipeline import make_pipeline
         from sklearn.preprocessing import StandardScaler
+        from sklearn.utils.class_weight import compute_sample_weight
         import joblib
     except ImportError as e:
         print(f"train: skipped (missing dep: {e}). pip install scikit-learn joblib")
         return
 
-    X = np.array([r[:6] for r in rows], dtype=float)  # the 6 features
-    y = np.array([r[6] for r in rows], dtype=int)      # label
+    N_FEATURES = 8  # must match ml_scorer.N_FEATURES
+    X = np.array([r[:N_FEATURES] for r in rows], dtype=float)
+    y = np.array([r[N_FEATURES] for r in rows], dtype=int)  # label column
     if y.sum() == 0:
         print("train: no positive (fraud) samples — aborting")
         return
@@ -426,12 +436,20 @@ def train(rows: list[list], model_path: Path) -> None:
     X_tr, X_te, y_tr, y_te = train_test_split(
         X, y, test_size=0.2, random_state=42, stratify=y
     )
-    # Scaler + LR pipeline; predict_proba is what MLScorer calls.
+    # GradientBoosting outperforms LR on tabular fraud data and is still
+    # lightweight (sklearn-only, no GPU, fast inference).
     model = make_pipeline(
         StandardScaler(),
-        LogisticRegression(max_iter=1000, class_weight="balanced"),
+        GradientBoostingClassifier(
+            n_estimators=100,
+            max_depth=3,
+            learning_rate=0.1,
+            subsample=0.8,
+            random_state=42,
+        ),
     )
-    model.fit(X_tr, y_tr)
+    sw = compute_sample_weight("balanced", y_tr)
+    model.fit(X_tr, y_tr, gradientboostingclassifier__sample_weight=sw)
 
     proba = model.predict_proba(X_te)[:, 1]
     pred = (proba >= 0.5).astype(int)
@@ -439,10 +457,14 @@ def train(rows: list[list], model_path: Path) -> None:
     print(classification_report(y_te, pred, digits=3, target_names=["legit", "fraud"]))
     print(f"ROC-AUC: {roc_auc_score(y_te, proba):.3f}")
 
+    # Final fit on all data before saving.
+    sw_all = compute_sample_weight("balanced", y)
+    model.fit(X, y, gradientboostingclassifier__sample_weight=sw_all)
+
     model_path.parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(model, model_path)
     print(f"\nmodel -> {model_path}")
-    print("Restart the API (or call reload_ml_scorer) to activate ML scoring.")
+    print("Restart the API (or call POST /api/v1/risk/ml/reload) to activate.")
 
 
 def main() -> None:

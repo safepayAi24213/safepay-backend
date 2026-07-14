@@ -40,7 +40,7 @@ class AdminUserDTO(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: str
-    email: str
+    email: Optional[str] = None
     full_name: str
     phone: Optional[str]
     role: str
@@ -54,6 +54,7 @@ class AdminUserDTO(BaseModel):
     is_active: bool
     is_verified: bool
     is_super_admin: bool = False
+    mfa_enrolled: bool = False
     created_at: datetime
 
 
@@ -93,6 +94,8 @@ class AdminAlertDTO(BaseModel):
     id: str
     user_id: str
     user_email: Optional[str] = None
+    user_name: Optional[str] = None
+    user_phone: Optional[str] = None
     transaction_id: Optional[str]
     level: AlertLevel
     score: Decimal
@@ -132,7 +135,7 @@ class CaseSubscriberDTO(BaseModel):
 
     id: str
     full_name: str
-    email: str
+    email: Optional[str] = None
     phone: Optional[str]
     is_active: bool
     is_verified: bool

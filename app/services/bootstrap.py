@@ -47,10 +47,7 @@ def ensure_roles_and_permissions(db: Session) -> None:
         ("compliance", "Access to auditing, exports, and transaction details", [
             "export_compliance_data", "view_transactions", "view_analytics"
         ]),
-        ("user", "Default end-user/customer profile", []),
-        ("finance", "Access to transactions and financial exports", [
-            "view_transactions", "export_compliance_data"
-        ])
+        ("user", "Default end-user/customer profile", [])
     ]
     
     for r_name, r_desc, r_perms in default_roles:

@@ -52,7 +52,9 @@ class User(Base):
         primary_key=True,
         default=lambda: str(uuid.uuid4()),
     )
-    email: Mapped[str] = mapped_column(String(255), unique=True, index=True, nullable=False)
+    # Email is optional now — mobile customers register with phone only.
+    # Web admin/analyst accounts still use email to sign in.
+    email: Mapped[Optional[str]] = mapped_column(String(255), unique=True, index=True, nullable=True)
     phone: Mapped[Optional[str]] = mapped_column(String(20), unique=True, index=True, nullable=True)
     full_name: Mapped[str] = mapped_column(String(120), nullable=False)
     hashed_password: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -108,6 +110,5 @@ class User(Base):
         onupdate=func.now(),
         nullable=False,
     )
-
     def __repr__(self) -> str:
-        return f"<User id={self.id} email={self.email} role={self.role.value}>"
+        return f"<User id={self.id} email={self.email} role={self.role.value if hasattr(self.role, 'value') else str(self.role)}>"

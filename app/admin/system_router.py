@@ -74,7 +74,7 @@ def system_info(
     role_rows = db.execute(
         select(User.role, func.count(User.id)).group_by(User.role)
     ).all()
-    role_counts = {role.value: count for role, count in role_rows}
+    role_counts = {role.value if hasattr(role, "value") else str(role): count for role, count in role_rows}
     counts_role = CountByRole(
         user=role_counts.get("user", 0),
         analyst=role_counts.get("analyst", 0),

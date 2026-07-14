@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from app.auth.dependencies import require_role
@@ -58,42 +58,74 @@ def list_cases(
     status_filter: Optional[CaseStatus] = Query(None, alias="status"),
     priority: Optional[CasePriority] = None,
     assigned_to_me: bool = Query(False),
+    assignee: Optional[str] = Query(None, description="Filter by assigned staff user id"),
+    date_basis: str = Query("opened", description="Which date the period applies to: opened|updated|closed"),
+    start: Optional[datetime] = Query(None, description="Period start, inclusive (ISO 8601)"),
+    end: Optional[datetime] = Query(None, description="Period end, exclusive (ISO 8601)"),
+    sort: str = Query("newest", description="newest|oldest|priority|updated"),
     q: Optional[str] = Query(None, description="Search title / summary"),
     limit: int = Query(50, le=200),
     offset: int = 0,
 ) -> CaseListResponse:
+    date_col = {
+        "opened": CaseFile.created_at,
+        "updated": CaseFile.updated_at,
+        "closed": CaseFile.closed_at,
+    }.get(date_basis, CaseFile.created_at)
+
+    # Filters shared by the item list AND the per-status tallies — everything
+    # except the status filter itself, so the KPI counts reflect the active
+    # period/priority/assignee while still showing every status column.
+    base_filters = []
+    if priority:
+        base_filters.append(CaseFile.priority == priority)
+    if assigned_to_me:
+        base_filters.append(CaseFile.assigned_to_id == user.id)
+    elif assignee:
+        base_filters.append(CaseFile.assigned_to_id == assignee)
+    if start is not None:
+        base_filters.append(date_col >= start)
+    if end is not None:
+        base_filters.append(date_col < end)
+    if q:
+        like = f"%{q}%"
+        base_filters.append((CaseFile.title.ilike(like)) | (CaseFile.summary.ilike(like)))
+
     stmt = select(CaseFile)
     count_stmt = select(func.count(CaseFile.id))
-
+    for f in base_filters:
+        stmt = stmt.where(f)
+        count_stmt = count_stmt.where(f)
     if status_filter:
         stmt = stmt.where(CaseFile.status == status_filter)
         count_stmt = count_stmt.where(CaseFile.status == status_filter)
-    if priority:
-        stmt = stmt.where(CaseFile.priority == priority)
-        count_stmt = count_stmt.where(CaseFile.priority == priority)
-    if assigned_to_me:
-        stmt = stmt.where(CaseFile.assigned_to_id == user.id)
-        count_stmt = count_stmt.where(CaseFile.assigned_to_id == user.id)
-    if q:
-        like = f"%{q}%"
-        stmt = stmt.where(
-            (CaseFile.title.ilike(like)) | (CaseFile.summary.ilike(like))
-        )
-        count_stmt = count_stmt.where(
-            (CaseFile.title.ilike(like)) | (CaseFile.summary.ilike(like))
-        )
+
+    # Ordering. "priority" ranks critical → low, newest as a tie-breaker.
+    priority_rank = case(
+        (CaseFile.priority == CasePriority.CRITICAL, 0),
+        (CaseFile.priority == CasePriority.HIGH, 1),
+        (CaseFile.priority == CasePriority.MEDIUM, 2),
+        (CaseFile.priority == CasePriority.LOW, 3),
+        else_=4,
+    )
+    if sort == "oldest":
+        stmt = stmt.order_by(CaseFile.created_at.asc())
+    elif sort == "priority":
+        stmt = stmt.order_by(priority_rank.asc(), CaseFile.created_at.desc())
+    elif sort == "updated":
+        stmt = stmt.order_by(CaseFile.updated_at.desc())
+    else:  # newest
+        stmt = stmt.order_by(CaseFile.created_at.desc())
 
     total = db.scalar(count_stmt) or 0
-    rows = db.execute(
-        stmt.order_by(CaseFile.created_at.desc()).limit(limit).offset(offset)
-    ).scalars().all()
+    rows = db.execute(stmt.limit(limit).offset(offset)).scalars().all()
     items = [_hydrate(db, c) for c in rows]
 
-    # Tallies across all rows that match the same filter (excluding status), so
-    # the frontend can show counts per status tab.
-    by_status_rows = db.execute(
-        select(CaseFile.status, func.count(CaseFile.id)).group_by(CaseFile.status)
-    ).all()
+    # Per-status tallies, scoped to the same base filters (minus status).
+    by_status_stmt = select(CaseFile.status, func.count(CaseFile.id))
+    for f in base_filters:
+        by_status_stmt = by_status_stmt.where(f)
+    by_status_rows = db.execute(by_status_stmt.group_by(CaseFile.status)).all()
     by_status = {s.value: c for s, c in by_status_rows}
     for st in CaseStatus:
         by_status.setdefault(st.value, 0)

@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.auth.dependencies import get_current_user
-from app.database import get_db
+from app.database import SessionLocal, get_db
 from app.models.fraud_alert import AlertStatus, FraudAlert
 from app.models.user import User
 from app.schemas.risk import (
@@ -20,6 +20,18 @@ from app.schemas.risk import (
 )
 
 router = APIRouter()
+
+
+def _maybe_retrain_background(user_id: str) -> None:
+    """Called in a background task after an alert response is recorded.
+
+    Opens its own DB session so it doesn't race with the already-closed request
+    session. If retraining fires, it saves a new model and hot-reloads it.
+    """
+    from app.services.adaptive_trainer import maybe_retrain
+
+    with SessionLocal() as db:
+        maybe_retrain(db, triggered_by=f"user-feedback/{user_id}")
 
 
 @router.get(
@@ -68,6 +80,7 @@ def list_alerts(
 def respond_alert(
     alert_id: str,
     payload: AlertRespondRequest,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> AlertRespondResponse:
@@ -89,5 +102,9 @@ def respond_alert(
     alert.resolved_at = now
     db.commit()
     db.refresh(alert)
+
+    # Each resolved alert adds a labeled sample to the training pool.
+    # Check threshold in the background so the user response is not delayed.
+    background_tasks.add_task(_maybe_retrain_background, user.id)
 
     return AlertRespondResponse(id=alert.id, status=alert.status, resolved_at=alert.resolved_at)

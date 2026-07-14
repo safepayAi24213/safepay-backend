@@ -1,21 +1,18 @@
-"""ML scoring scaffolding.
+"""ML scoring — feature extraction + sklearn model wrapper.
 
-This is intentionally minimal right now: the engine asks if a trained model
-is available; if not, it returns None and the rule-based score stands.
+Feature vector (8 features, kept in sync with training.py:build_real_rows):
+  [amount, amount_ratio, num_transactions, is_new_recipient,
+   flagged_count, blocked_count, is_night, max_amount_ratio]
 
-To enable Phase 4 properly:
-  1. Collect labelled samples (user_response on FraudAlert → 'reported' = fraud=1,
-     'confirmed' = fraud=0).
-  2. Train a sklearn IsolationForest / LogisticRegression on the feature
-     vectors produced by `_features()` below.
-  3. Save with `joblib.dump(model, settings.risk_model_path)`.
-  4. Restart — `MLScorer.load()` will pick it up automatically.
+The adaptive retraining pipeline (services/adaptive_trainer.py) retrains and
+hot-reloads this model automatically as user feedback accumulates.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Optional
 
@@ -27,6 +24,10 @@ logger = logging.getLogger("safepay.ml")
 
 MODEL_PATH_ENV = "SAFEPAY_RISK_MODEL_PATH"
 DEFAULT_MODEL_PATH = "app/risk_scoring/models/risk_v1.joblib"
+
+# Number of features — must match training.py:build_real_rows and
+# scripts/seed_and_train.py:features_from_state.
+N_FEATURES = 8
 
 
 def _features(
@@ -43,6 +44,14 @@ def _features(
     amount = float(txn.amount)
     amount_ratio = amount / avg if avg > 0 else 0.0
 
+    # Time-of-day signal: scoring happens at transaction time, so now() is correct.
+    hour = datetime.now(timezone.utc).hour
+    is_night = 1.0 if 0 <= hour <= 5 else 0.0
+
+    # How large is this transaction relative to the user's personal historical max?
+    max_amt = float(profile.max_amount or 0)
+    max_amount_ratio = amount / max_amt if max_amt > 0 else 1.0
+
     return [
         amount,
         amount_ratio,
@@ -50,6 +59,8 @@ def _features(
         is_new_recipient,
         float(profile.flagged_count or 0),
         float(profile.blocked_count or 0),
+        is_night,
+        max_amount_ratio,
     ]
 
 
@@ -100,6 +111,51 @@ class MLScorer:
 
 
 _scorer: Optional[MLScorer] = None
+
+# Human-readable labels for each feature position (must match _features order).
+FEATURE_META: list[tuple[str, str, str]] = [
+    ("amount",           "Transaction Amount",       "The value of the transaction in Rwandan Francs (RWF)."),
+    ("amount_ratio",     "Amount vs User Average",   "How large this transaction is compared to what the user normally sends."),
+    ("num_transactions", "Transaction History",      "Total number of past transactions the user has completed."),
+    ("is_new_recipient", "First-Time Recipient",     "1 if this is the first time the user has sent to this phone number, else 0."),
+    ("flagged_count",    "Prior Fraud Flags",        "Number of times this account has previously been flagged as suspicious."),
+    ("blocked_count",    "Prior Blocked Txns",       "Number of transactions that have previously been blocked on this account."),
+    ("is_night",         "Night-Time Transaction",   "1 if the transaction occurs between midnight and 06:00, else 0."),
+    ("max_amount_ratio", "vs Personal Maximum",      "How this amount compares to the largest transaction the user has ever made."),
+]
+
+
+def get_feature_importances() -> list[dict]:
+    """Return feature names + importance scores from the trained model.
+
+    Returns an empty list if no model is loaded or the model type does not
+    expose feature_importances_ (e.g. IsolationForest).
+    """
+    scorer = get_ml_scorer()
+    if not scorer.is_available() or scorer._model is None:
+        return []
+    try:
+        # sklearn Pipeline — the last step is the classifier.
+        clf = scorer._model[-1]
+        importances = getattr(clf, "feature_importances_", None)
+        if importances is None:
+            return []
+        total = sum(importances) or 1.0
+        result = []
+        for i, (name, label, description) in enumerate(FEATURE_META):
+            imp = float(importances[i]) if i < len(importances) else 0.0
+            result.append({
+                "name": name,
+                "label": label,
+                "description": description,
+                "importance": round(imp, 4),
+                "importance_pct": round(imp / total * 100, 1),
+            })
+        # Sort highest importance first for readability.
+        result.sort(key=lambda x: x["importance"], reverse=True)
+        return result
+    except Exception:
+        return []
 
 
 def get_ml_scorer() -> MLScorer:

@@ -10,21 +10,26 @@ from app.models.user import User, UserRole
 
 
 class UserBase(BaseModel):
-    email: EmailStr
+    # Optional — mobile customers sign up with phone only; web admins use email.
+    email: EmailStr | None = None
     full_name: str = Field(min_length=2, max_length=120)
     phone: str | None = Field(default=None, max_length=20)
 
 
 class UserCreate(UserBase):
-    """Used by mobile registration. Role is always 'user' (set server-side)."""
+    """Used by mobile registration. Role is always 'user' (set server-side).
+    Phone is the primary identifier and is required. Password is optional —
+    mobile customers are passwordless and authenticate with a PIN."""
 
-    password: str = Field(min_length=6, max_length=128)
+    phone: str = Field(min_length=6, max_length=20)
+    password: str | None = Field(default=None, min_length=6, max_length=128)
 
 
 class UserCreateAdmin(UserCreate):
     """Used by admin endpoints to create analysts / admins on the web side."""
 
     role: UserRole = UserRole.USER
+    national_id: str | None = Field(default=None, min_length=5, max_length=50)
 
 
 class UserLogin(BaseModel):

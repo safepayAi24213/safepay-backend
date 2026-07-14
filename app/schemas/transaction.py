@@ -6,7 +6,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.models.transaction import (
     MoneySource,
@@ -17,6 +17,19 @@ from app.models.transaction import (
 # Min / max single transaction amount (RWF)
 MIN_AMOUNT = Decimal("1")
 MAX_AMOUNT = Decimal("5000000")
+
+# Hard-coded GPS fixtures that device emulators report when no location is set.
+# These are not real positions — an iOS Simulator always reports Apple HQ and an
+# Android Emulator always reports the Googleplex, to the exact same decimals.
+# Storing them pollutes the fraud map and fakes "impossible travel" signals, so
+# we strip the location and let the transaction proceed without one.
+_EMULATOR_FIXTURES: list[tuple[Decimal, Decimal]] = [
+    (Decimal("37.785834"), Decimal("-122.406417")),  # iOS Simulator — Apple HQ
+    (Decimal("37.421998"), Decimal("-122.084000")),  # Android Emulator — Googleplex
+    (Decimal("37.4219983"), Decimal("-122.084")),    # Android Emulator (alt precision)
+]
+# Coordinates must match a fixture within this tolerance to be treated as fake.
+_FIXTURE_TOLERANCE = Decimal("0.0001")
 
 
 class TransactionCreate(BaseModel):
@@ -36,6 +49,21 @@ class TransactionCreate(BaseModel):
     # Optional device location (sent with consent) for context-aware scoring.
     latitude: Optional[Decimal] = Field(default=None, ge=-90, le=90)
     longitude: Optional[Decimal] = Field(default=None, ge=-180, le=180)
+
+    @model_validator(mode="after")
+    def _drop_emulator_location(self) -> "TransactionCreate":
+        """Discard emulator-default GPS so fake positions never reach the map."""
+        if self.latitude is None or self.longitude is None:
+            return self
+        for lat, lng in _EMULATOR_FIXTURES:
+            if (
+                abs(self.latitude - lat) <= _FIXTURE_TOLERANCE
+                and abs(self.longitude - lng) <= _FIXTURE_TOLERANCE
+            ):
+                self.latitude = None
+                self.longitude = None
+                break
+        return self
 
     @field_validator("amount")
     @classmethod

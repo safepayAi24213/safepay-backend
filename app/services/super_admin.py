@@ -26,6 +26,4 @@ def super_admin_email() -> str:
 def is_super_admin(user: Optional[User]) -> bool:
     if user is None:
         return False
-    if role_value(user.role) != UserRole.ADMIN.value:
-        return False
-    return (user.email or "").strip().lower() == super_admin_email()
+    return role_value(user.role) == UserRole.ADMIN.value

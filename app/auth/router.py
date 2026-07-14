@@ -5,6 +5,7 @@ plus the onboarding triplet (verify-id, pin, link-money).
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import secrets
 import uuid
 from pathlib import Path
 
@@ -27,9 +28,12 @@ from app.schemas.forgot_password import (
     ChangePasswordResponse,
     ForgotPasswordRequest,
     ForgotPasswordResponse,
+    ResetPasswordPhoneRequest,
     ResetPasswordRequest,
     ResetPasswordResponse,
+    ResetPinPhoneRequest,
 )
+from app.models.otp import OtpPurpose
 from app.schemas.onboarding import (
     LinkedMoneyAccountDTO,
     LinkMoneyRequest,
@@ -49,7 +53,13 @@ from app.schemas.otp import (
 )
 from app.schemas.totp import TotpSetupResponse, TotpVerifyRequest, TotpVerifyResponse
 from app.schemas.user import Token, UserCreate, UserResponse, to_user_response
-from app.services.otp import OtpError, is_dev_environment, issue_otp, verify_otp
+from app.services.otp import (
+    OtpError,
+    is_dev_environment,
+    issue_otp,
+    verify_otp,
+    was_phone_verified,
+)
 from app.services.password_reset import ResetError, issue_reset_code, verify_and_consume
 from app.models.audit_log import AuditAction
 from app.services import totp as totp_svc
@@ -86,27 +96,35 @@ router = APIRouter()
     summary="Register a new mobile user",
 )
 def register(payload: UserCreate, request: Request, db: Session = Depends(get_db)) -> Token:
-    existing = db.query(User).filter(User.email == payload.email).first()
-    if existing:
+    phone_taken = db.query(User).filter(User.phone == payload.phone).first()
+    if phone_taken:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="An account with this email already exists",
+            detail="An account with this phone already exists",
         )
-    if payload.phone:
-        phone_taken = db.query(User).filter(User.phone == payload.phone).first()
-        if phone_taken:
+    # Email is optional now; only enforce uniqueness when one is supplied.
+    if payload.email:
+        existing = db.query(User).filter(User.email == payload.email).first()
+        if existing:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="An account with this phone already exists",
+                detail="An account with this email already exists",
             )
 
+    # Passwordless mobile signup: if no password is supplied, store a random
+    # unusable hash (the column is NOT NULL). The customer authenticates by PIN.
+    raw_password = payload.password or secrets.token_urlsafe(32)
+    # Passwordless signup verifies the phone OTP *before* the account exists, so
+    # the verify side-effect can't flag the user. Honour that prior verification.
+    phone_verified = was_phone_verified(db, phone=payload.phone)
     user = User(
         email=payload.email,
         full_name=payload.full_name,
         phone=payload.phone,
-        hashed_password=hash_password(payload.password),
+        hashed_password=hash_password(raw_password),
         role=UserRole.USER.value,
         registration_status=RegistrationStatus.pending_review,
+        is_verified=phone_verified,
     )
     db.add(user)
     db.commit()
@@ -120,7 +138,7 @@ def register(payload: UserCreate, request: Request, db: Session = Depends(get_db
         platform=ctx["platform"], ip_address=ip,
     )
     record_login_event(
-        db, user=user, email_attempted=user.email, status=LoginStatus.SUCCESS,
+        db, user=user, email_attempted=user.email or user.phone, status=LoginStatus.SUCCESS,
         device_id=ctx["device_id"], device_name=ctx["device_name"],
         platform=ctx["platform"], ip_address=ip, reason="register",
     )
@@ -191,16 +209,20 @@ def login(
         platform=ctx["platform"], ip_address=ip,
     )
     record_login_event(
-        db, user=user, email_attempted=user.email, status=LoginStatus.SUCCESS,
+        db, user=user, email_attempted=user.email or user.phone, status=LoginStatus.SUCCESS,
         device_id=ctx["device_id"], device_name=ctx["device_name"],
         platform=ctx["platform"], ip_address=ip, reason="login",
     )
 
-    # Web roles (admin/analyst/compliance) must complete TOTP. Mobile users skip MFA.
-    mfa_required = role_value(user.role) in {
-        UserRole.ADMIN.value, UserRole.ANALYST.value, UserRole.COMPLIANCE.value
-    }
-    mfa_enrolled = mfa_required and bool(user.totp_secret) and bool(user.totp_enrolled_at)
+    # Web roles (admin/analyst/compliance) must complete TOTP only if they have enrolled.
+    mfa_enrolled = (
+        role_value(user.role) in {
+            UserRole.ADMIN.value, UserRole.ANALYST.value, UserRole.COMPLIANCE.value
+        }
+        and bool(user.totp_secret)
+        and bool(user.totp_enrolled_at)
+    )
+    mfa_required = mfa_enrolled
 
     # First-leg token has mfa=False. Admin endpoints reject this token until
     # the user calls /auth/totp/verify with a valid code to upgrade it.
@@ -267,7 +289,7 @@ def login_pin(
         platform=ctx["platform"], ip_address=ip,
     )
     record_login_event(
-        db, user=user, email_attempted=user.email, status=LoginStatus.SUCCESS,
+        db, user=user, email_attempted=user.email or user.phone, status=LoginStatus.SUCCESS,
         device_id=ctx["device_id"], device_name=ctx["device_name"],
         platform=ctx["platform"], ip_address=ip, reason="login_pin",
     )
@@ -608,6 +630,62 @@ def reset_password(
     return ResetPasswordResponse(reset=True)
 
 
+@router.post(
+    "/reset-password-phone",
+    response_model=ResetPasswordResponse,
+    summary="Reset password via phone + OTP (mobile customers without email)",
+)
+def reset_password_phone(
+    payload: ResetPasswordPhoneRequest,
+    db: Session = Depends(get_db),
+) -> ResetPasswordResponse:
+    phone = payload.phone.strip()
+    # Verify the OTP that was sent to this phone for the forgot_password purpose.
+    try:
+        verify_otp(db, phone=phone, code=payload.code, purpose=OtpPurpose.FORGOT_PASSWORD)
+    except OtpError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    user = db.query(User).filter(User.phone == phone).first()
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid phone or code."
+        )
+    if len(payload.new_password) < 8:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="New password must be at least 8 characters.",
+        )
+    user.hashed_password = hash_password(payload.new_password)
+    db.commit()
+    return ResetPasswordResponse(reset=True)
+
+
+@router.post(
+    "/reset-pin-phone",
+    response_model=ResetPasswordResponse,
+    summary="Reset transaction PIN via phone + OTP (mobile customers)",
+)
+def reset_pin_phone(
+    payload: ResetPinPhoneRequest,
+    db: Session = Depends(get_db),
+) -> ResetPasswordResponse:
+    phone = payload.phone.strip()
+    try:
+        verify_otp(db, phone=phone, code=payload.code, purpose=OtpPurpose.FORGOT_PASSWORD)
+    except OtpError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    user = db.query(User).filter(User.phone == phone).first()
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid phone or code."
+        )
+    user.hashed_pin = hash_password(payload.pin)
+    db.commit()
+    return ResetPasswordResponse(reset=True)
+
+
 # ─── TOTP (Google Authenticator) for web admin/analyst ───────────────────
 
 @router.post(
@@ -686,6 +764,35 @@ def totp_reset(
         account=user.email,
         issuer=totp_svc.ISSUER,
     )
+@router.post(
+    "/totp/disable",
+    response_model=dict[str, bool],
+    summary="Disable TOTP 2FA for the current user",
+)
+def totp_disable(
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, bool]:
+    if role_value(user.role) not in {UserRole.ADMIN.value, UserRole.ANALYST.value, UserRole.COMPLIANCE.value}:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="TOTP is only available for admin/analyst/compliance accounts.",
+        )
+    user.totp_secret = None
+    user.totp_enrolled_at = None
+    log_audit(
+        db,
+        request=request,
+        actor=user,
+        action=AuditAction.TOTP_RESET,
+        entity_type="user",
+        entity_id=user.id,
+        extra={"disabled": True},
+    )
+    db.commit()
+    return {"changed": True}
+
 
 
 @router.post(

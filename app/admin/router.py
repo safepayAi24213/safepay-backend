@@ -11,7 +11,7 @@ from decimal import Decimal
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session
 
@@ -58,6 +58,7 @@ def _user_dto(user: User) -> AdminUserDTO:
     """Build an AdminUserDTO with the runtime-computed is_super_admin flag."""
     dto = AdminUserDTO.model_validate(user)
     dto.is_super_admin = is_super_admin(user)
+    dto.mfa_enrolled = bool(user.totp_secret) and bool(user.totp_enrolled_at)
     return dto
 
 router = APIRouter()
@@ -189,6 +190,10 @@ def list_users(
     q: Optional[str] = Query(None, description="Search email / phone / name"),
     role: Optional[str] = None,
     registration_status: Optional[RegistrationStatus] = None,
+    is_active: Optional[bool] = Query(None, description="Account active vs suspended"),
+    is_verified: Optional[bool] = Query(None, description="KYC verified vs not"),
+    sort: str = Query("joined", description="joined | name | status"),
+    order: str = Query("desc", description="asc | desc"),
     limit: int = Query(50, le=200),
     offset: int = 0,
 ) -> AdminUserListResponse:
@@ -205,13 +210,193 @@ def list_users(
     if registration_status is not None:
         stmt = stmt.where(User.registration_status == registration_status)
         count_stmt = count_stmt.where(User.registration_status == registration_status)
+    if is_active is not None:
+        stmt = stmt.where(User.is_active == is_active)
+        count_stmt = count_stmt.where(User.is_active == is_active)
+    if is_verified is not None:
+        stmt = stmt.where(User.is_verified == is_verified)
+        count_stmt = count_stmt.where(User.is_verified == is_verified)
     total = db.scalar(count_stmt) or 0
+    sort_col = {
+        "joined": User.created_at,
+        "name": User.full_name,
+        "status": User.registration_status,
+    }.get(sort, User.created_at)
+    ordering = sort_col.asc() if order == "asc" else sort_col.desc()
     rows = db.execute(
-        stmt.order_by(User.created_at.desc()).limit(limit).offset(offset)
+        stmt.order_by(ordering).limit(limit).offset(offset)
     ).scalars().all()
     return AdminUserListResponse(
         items=[_user_dto(u) for u in rows],
         total=total,
+    )
+
+
+@router.get(
+    "/users/{user_id}",
+    response_model=AdminUserDTO,
+    summary="Get a single user (admin/analyst)",
+)
+def get_user(
+    user_id: str,
+    db: Session = Depends(get_db),
+    _: User = Depends(AnalystOrAdmin),
+) -> AdminUserDTO:
+    user = db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    return _user_dto(user)
+
+
+class StatementTxnDTO(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: str
+    reference: str
+    created_at: datetime
+    kind: str
+    recipient_name: str
+    recipient_phone: str
+    source: str
+    amount: Decimal
+    fee: Decimal
+    total: Decimal
+    status: str
+    direction: str = "out"  # "out" = sent, "in" = received
+    counterparty: str = ""  # who the money went to (out) or came from (in)
+
+
+class StatementSummary(BaseModel):
+    count: int
+    total_in: Decimal
+    total_out: Decimal
+    total_fees: Decimal
+    net: Decimal
+
+
+class StatementSubscriber(BaseModel):
+    id: str
+    full_name: str
+    phone: Optional[str]
+    registration_status: str
+    is_verified: bool
+    national_id: Optional[str] = None
+    member_since: datetime
+
+
+class UserStatementResponse(BaseModel):
+    subscriber: StatementSubscriber
+    start: datetime
+    end: datetime
+    transactions: list[StatementTxnDTO]
+    summary: StatementSummary
+
+
+@router.get(
+    "/users/{user_id}/statement",
+    response_model=UserStatementResponse,
+    summary="Account statement for a subscriber over a date range (service desk)",
+)
+def user_statement(
+    user_id: str,
+    request: Request,
+    start: datetime = Query(..., description="Range start (ISO 8601)"),
+    end: datetime = Query(..., description="Range end (ISO 8601)"),
+    db: Session = Depends(get_db),
+    actor: User = Depends(AnalystOrAdmin),
+) -> UserStatementResponse:
+    user = db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+
+    # Statements are only issued for approved (verified) accounts.
+    reg = str(getattr(user.registration_status, "value", user.registration_status))
+    if reg != RegistrationStatus.approved.value:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Statements are only available for approved accounts.",
+        )
+
+    def _dto(t: Transaction, direction: str, counterparty: str) -> StatementTxnDTO:
+        dto = StatementTxnDTO.model_validate(t)
+        dto.direction = direction
+        dto.counterparty = counterparty
+        return dto
+
+    # Sent (money out).
+    sent_rows = db.execute(
+        select(Transaction).where(
+            Transaction.sender_id == user_id,
+            Transaction.created_at >= start,
+            Transaction.created_at < end,
+        )
+    ).scalars().all()
+
+    # Received (money in) — transactions whose recipient phone matches this
+    # subscriber (match on the last 9 digits so +250… and 0… both hit).
+    digits = "".join(c for c in (user.phone or "") if c.isdigit())
+    last9 = digits[-9:] if len(digits) >= 9 else digits
+    recv_rows: list[Transaction] = []
+    if last9:
+        recv_rows = db.execute(
+            select(Transaction).where(
+                Transaction.recipient_phone.like(f"%{last9}%"),
+                Transaction.sender_id != user_id,
+                Transaction.created_at >= start,
+                Transaction.created_at < end,
+            )
+        ).scalars().all()
+
+    # Look up sender names for the received rows (counterparty).
+    sender_ids = {t.sender_id for t in recv_rows}
+    sender_map: dict[str, str] = {}
+    if sender_ids:
+        sender_map = {
+            sid: name
+            for sid, name in db.execute(
+                select(User.id, User.full_name).where(User.id.in_(sender_ids))
+            ).all()
+        }
+
+    txns = [_dto(t, "out", t.recipient_name) for t in sent_rows]
+    txns += [_dto(t, "in", sender_map.get(t.sender_id, "Unknown")) for t in recv_rows]
+    txns.sort(key=lambda d: d.created_at)
+
+    total_out = sum((t.total for t in sent_rows), Decimal(0))
+    total_in = sum((t.amount for t in recv_rows), Decimal(0))
+    summary = StatementSummary(
+        count=len(txns),
+        total_in=total_in,
+        total_out=total_out,
+        total_fees=sum((t.fee for t in sent_rows), Decimal(0)),
+        net=total_in - total_out,
+    )
+
+    # A statement is a data export — log who generated it, for whom, and the range.
+    log_audit(
+        db,
+        request=request,
+        actor=actor,
+        action=AuditAction.REPORT_GENERATED,
+        entity_type="user",
+        entity_id=user_id,
+        extra={"kind": "account_statement", "start": start.isoformat(), "end": end.isoformat(), "count": len(txns)},
+    )
+    db.commit()
+
+    return UserStatementResponse(
+        subscriber=StatementSubscriber(
+            id=user.id,
+            full_name=user.full_name,
+            phone=user.phone,
+            registration_status=str(getattr(user.registration_status, "value", user.registration_status)),
+            is_verified=user.is_verified,
+            national_id=user.national_id,
+            member_since=user.created_at,
+        ),
+        start=start,
+        end=end,
+        transactions=txns,
+        summary=summary,
     )
 
 
@@ -260,6 +445,7 @@ def create_user(
         email=payload.email,
         full_name=payload.full_name.strip(),
         phone=(payload.phone or None),
+        national_id=(payload.national_id or None),
         hashed_password=hash_password(payload.password),
         role=payload.role,
         # Staff accounts created here are immediately usable; mobile users
@@ -276,7 +462,7 @@ def create_user(
         action=AuditAction.USER_ROLE_CHANGED,  # treat creation as "set initial role"
         entity_type="user",
         entity_id=user.id,
-        after={"email": user.email, "role": user.role.value, "is_active": user.is_active},
+        after={"email": user.email, "role": user.role.value if hasattr(user.role, "value") else str(user.role), "is_active": user.is_active},
         extra={"created": True, "by_email": actor.email},
     )
     db.commit()
@@ -330,8 +516,8 @@ def change_role(
         action=AuditAction.USER_ROLE_CHANGED,
         entity_type="user",
         entity_id=user.id,
-        before={"role": old_role.value if old_role else None},
-        after={"role": new_role.value},
+        before={"role": old_role.value if hasattr(old_role, "value") else (str(old_role) if old_role else None)},
+        after={"role": new_role.value if hasattr(new_role, "value") else str(new_role)},
         extra={"target_email": user.email},
     )
     db.commit()
@@ -477,6 +663,8 @@ def list_alerts(
     status_filter: Optional[str] = Query(None, alias="status"),
     level: Optional[str] = None,
     mine: bool = Query(False, description="When true, only alerts on transactions the caller sent"),
+    start: Optional[datetime] = Query(None, description="Range start (ISO 8601)"),
+    end: Optional[datetime] = Query(None, description="Range end (ISO 8601)"),
     limit: int = Query(50, le=200),
     offset: int = 0,
 ) -> AdminAlertListResponse:
@@ -488,6 +676,12 @@ def list_alerts(
     if level:
         stmt = stmt.where(FraudAlert.level == level)
         count_stmt = count_stmt.where(FraudAlert.level == level)
+    if start is not None:
+        stmt = stmt.where(FraudAlert.created_at >= start)
+        count_stmt = count_stmt.where(FraudAlert.created_at >= start)
+    if end is not None:
+        stmt = stmt.where(FraudAlert.created_at < end)
+        count_stmt = count_stmt.where(FraudAlert.created_at < end)
     if mine:
         # Scope to alerts where the caller is the subscriber the alert is about.
         # (As the case-files feature lands we'll add an assignee_id and prefer it
@@ -500,17 +694,20 @@ def list_alerts(
     ).scalars().all()
 
     user_ids = {a.user_id for a in rows}
-    user_map: dict[str, str] = {}
+    user_map: dict[str, tuple[str | None, str | None, str | None]] = {}
     if user_ids:
         user_rows = db.execute(
-            select(User.id, User.email).where(User.id.in_(user_ids))
+            select(User.id, User.email, User.full_name, User.phone).where(User.id.in_(user_ids))
         ).all()
-        user_map = {uid: email for uid, email in user_rows}
+        user_map = {uid: (email, name, phone) for uid, email, name, phone in user_rows}
 
     items: list[AdminAlertDTO] = []
     for a in rows:
         dto = AdminAlertDTO.model_validate(a)
-        dto.user_email = user_map.get(a.user_id)
+        email, name, phone = user_map.get(a.user_id, (None, None, None))
+        dto.user_email = email
+        dto.user_name = name
+        dto.user_phone = phone
         items.append(dto)
     return AdminAlertListResponse(items=items, total=total)
 
@@ -868,6 +1065,8 @@ class GeoResponse(BaseModel):
 def analytics_geo(
     db: Session = Depends(get_db),
     _: User = Depends(AnyStaff),
+    start: Optional[datetime] = Query(None, description="Range start (ISO 8601)"),
+    end: Optional[datetime] = Query(None, description="Range end (ISO 8601)"),
 ) -> GeoResponse:
     # Cluster to 1-decimal cells (~11 km) so nearby transactions group together.
     lat = func.round(Transaction.latitude, 1)
@@ -875,7 +1074,7 @@ def analytics_geo(
     fraud = func.sum(
         case((Transaction.risk_level.in_(["high", "blocked"]), 1), else_=0)
     )
-    rows = db.execute(
+    stmt = (
         select(
             lat.label("lat"),
             lng.label("lng"),
@@ -886,7 +1085,12 @@ def analytics_geo(
         .where(Transaction.latitude.isnot(None))
         .where(Transaction.longitude.isnot(None))
         .group_by(lat, lng)
-    ).all()
+    )
+    if start is not None:
+        stmt = stmt.where(Transaction.created_at >= start)
+    if end is not None:
+        stmt = stmt.where(Transaction.created_at < end)
+    rows = db.execute(stmt).all()
 
     points = [
         GeoPoint(
@@ -899,6 +1103,174 @@ def analytics_geo(
         for r in rows
     ]
     return GeoResponse(points=points, total=sum(p.count for p in points))
+
+
+class SourceVolume(BaseModel):
+    source: str
+    volume: Decimal
+
+
+class PeriodSummaryResponse(BaseModel):
+    start: datetime
+    end: datetime
+    transactions: int
+    volume: Decimal
+    alerts: int
+    high_risk: int
+    new_users: int
+    flagged_rate: float
+    # Period-scoped breakdowns for the dashboard visuals.
+    risk_dist: dict[str, int]
+    alerts_by_level: dict[str, int]
+    source_mix: list[SourceVolume]
+
+
+@router.get(
+    "/analytics/period-summary",
+    response_model=PeriodSummaryResponse,
+    summary="KPI summary + breakdowns for a date range (dashboard period filter)",
+)
+def period_summary(
+    start: datetime = Query(..., description="Range start, inclusive (ISO 8601)"),
+    end: datetime = Query(..., description="Range end, exclusive (ISO 8601)"),
+    db: Session = Depends(get_db),
+    _: User = Depends(AnalystOrAdmin),
+) -> PeriodSummaryResponse:
+    tx_range = (Transaction.created_at >= start) & (Transaction.created_at < end)
+    al_range = (FraudAlert.created_at >= start) & (FraudAlert.created_at < end)
+
+    transactions = db.scalar(select(func.count(Transaction.id)).where(tx_range)) or 0
+    volume = db.scalar(
+        select(func.coalesce(func.sum(Transaction.amount), 0)).where(tx_range)
+    ) or 0
+    alerts = db.scalar(select(func.count(FraudAlert.id)).where(al_range)) or 0
+    high_risk = db.scalar(
+        select(func.count(FraudAlert.id)).where(
+            al_range, FraudAlert.level.in_(["high", "blocked"])
+        )
+    ) or 0
+    new_users = db.scalar(
+        select(func.count(User.id)).where(
+            User.created_at >= start, User.created_at < end
+        )
+    ) or 0
+    flagged_rate = round((alerts / transactions) * 100, 1) if transactions else 0.0
+
+    levels = ["low", "medium", "high", "blocked"]
+
+    # Transactions by risk level (in range).
+    risk_dist = {lvl: 0 for lvl in levels}
+    for lvl, cnt in db.execute(
+        select(Transaction.risk_level, func.count(Transaction.id))
+        .where(tx_range, Transaction.risk_level.isnot(None))
+        .group_by(Transaction.risk_level)
+    ).all():
+        if lvl in risk_dist:
+            risk_dist[lvl] = int(cnt)
+
+    # Alerts by severity (in range).
+    alerts_by_level = {lvl: 0 for lvl in levels}
+    for lvl, cnt in db.execute(
+        select(FraudAlert.level, func.count(FraudAlert.id))
+        .where(al_range)
+        .group_by(FraudAlert.level)
+    ).all():
+        key = lvl.value if hasattr(lvl, "value") else str(lvl)
+        if key in alerts_by_level:
+            alerts_by_level[key] = int(cnt)
+
+    # Volume by source (in range), largest first.
+    source_mix = [
+        SourceVolume(source=str(src), volume=Decimal(vol or 0))
+        for src, vol in db.execute(
+            select(Transaction.source, func.coalesce(func.sum(Transaction.amount), 0))
+            .where(tx_range)
+            .group_by(Transaction.source)
+            .order_by(func.coalesce(func.sum(Transaction.amount), 0).desc())
+        ).all()
+    ]
+
+    return PeriodSummaryResponse(
+        start=start,
+        end=end,
+        transactions=int(transactions),
+        volume=Decimal(volume),
+        alerts=int(alerts),
+        high_risk=int(high_risk),
+        new_users=int(new_users),
+        flagged_rate=flagged_rate,
+        risk_dist=risk_dist,
+        alerts_by_level=alerts_by_level,
+        source_mix=source_mix,
+    )
+
+
+class SeriesPoint(BaseModel):
+    bucket: datetime
+    transactions: int
+    alerts: int
+    volume: Decimal
+
+
+class PeriodSeriesResponse(BaseModel):
+    bucket: str  # "hour" | "day"
+    points: list[SeriesPoint]
+
+
+@router.get(
+    "/analytics/period-series",
+    response_model=PeriodSeriesResponse,
+    summary="Transactions/alerts time-series for a date range (dashboard trend)",
+)
+def period_series(
+    start: datetime = Query(..., description="Range start (ISO 8601)"),
+    end: datetime = Query(..., description="Range end (ISO 8601)"),
+    bucket: str = Query("day", description="'hour' or 'day'"),
+    db: Session = Depends(get_db),
+    _: User = Depends(AnalystOrAdmin),
+) -> PeriodSeriesResponse:
+    unit = "hour" if bucket == "hour" else "day"
+    step = timedelta(hours=1) if unit == "hour" else timedelta(days=1)
+
+    def key(dt: datetime) -> datetime:
+        dt = dt.astimezone(timezone.utc)
+        if unit == "hour":
+            return dt.replace(minute=0, second=0, microsecond=0)
+        return dt.replace(hour=0, minute=0, second=0, microsecond=0)
+
+    # Bucket in Python (from raw timestamps) so the axis keys always align.
+    tx_map: dict[datetime, tuple[int, Decimal]] = {}
+    for created_at, amount in db.execute(
+        select(Transaction.created_at, Transaction.amount).where(
+            Transaction.created_at >= start, Transaction.created_at < end
+        )
+    ).all():
+        k = key(created_at)
+        cnt, vol = tx_map.get(k, (0, Decimal(0)))
+        tx_map[k] = (cnt + 1, vol + Decimal(amount or 0))
+
+    al_map: dict[datetime, int] = {}
+    for (created_at,) in db.execute(
+        select(FraudAlert.created_at).where(
+            FraudAlert.created_at >= start, FraudAlert.created_at < end
+        )
+    ).all():
+        k = key(created_at)
+        al_map[k] = al_map.get(k, 0) + 1
+
+    # Continuous axis from the truncated start to end.
+    points: list[SeriesPoint] = []
+    cur = key(start)
+    guard = 0
+    while cur < end and guard < 1500:
+        cnt, vol = tx_map.get(cur, (0, Decimal(0)))
+        points.append(
+            SeriesPoint(bucket=cur, transactions=cnt, alerts=al_map.get(cur, 0), volume=vol)
+        )
+        cur = cur + step
+        guard += 1
+
+    return PeriodSeriesResponse(bucket=unit, points=points)
 
 
 # ─── User Approvals & Reject ──────────────────────────────────────────────────
@@ -1066,3 +1438,119 @@ def list_permissions_endpoint(
 ) -> list[str]:
     perms = db.execute(select(Permission)).scalars().all()
     return [p.name for p in perms]
+
+
+@router.get(
+    "/roles/{role_id}",
+    response_model=RoleResponse,
+    summary="Get a specific role details (admin only)",
+)
+def get_role(
+    role_id: str,
+    db: Session = Depends(get_db),
+    _: User = Depends(AdminOnly),
+) -> RoleResponse:
+    role = db.execute(select(Role).where(Role.id == role_id)).scalars().first()
+    if not role:
+        raise HTTPException(status_code=404, detail="Role not found")
+    return _role_dto(role)
+
+
+@router.put(
+    "/roles/{role_id}",
+    response_model=RoleResponse,
+    summary="Update a role (admin only)",
+)
+def update_role(
+    role_id: str,
+    payload: RoleCreate,
+    request: Request,
+    db: Session = Depends(get_db),
+    actor: User = Depends(AdminOnly),
+) -> RoleResponse:
+    role = db.execute(select(Role).where(Role.id == role_id)).scalars().first()
+    if not role:
+        raise HTTPException(status_code=404, detail="Role not found")
+    
+    system_roles = ["admin", "analyst", "compliance", "user"]
+    name_clean = payload.name.strip().lower()
+    if role.name in system_roles and name_clean != role.name:
+        raise HTTPException(
+            status_code=403,
+            detail=f"System-reserved role '{role.name}' cannot be renamed."
+        )
+        
+    name_clean = payload.name.strip().lower()
+    if name_clean != role.name:
+        existing = db.execute(select(Role).where(Role.name == name_clean)).scalars().first()
+        if existing:
+            raise HTTPException(
+                status_code=409,
+                detail="A role with this name already exists"
+            )
+        role.name = name_clean
+        
+    role.description = payload.description
+    
+    if payload.permissions is not None:
+        perms = db.execute(
+            select(Permission).where(Permission.name.in_(payload.permissions))
+        ).scalars().all()
+        role.permissions = perms
+        
+    log_audit(
+        db,
+        request=request,
+        actor=actor,
+        action=AuditAction.USER_ROLE_CHANGED,
+        entity_type="role",
+        entity_id=role.id,
+        after={"name": role.name, "permissions": [p.name for p in role.permissions]},
+    )
+    db.commit()
+    db.refresh(role)
+    return _role_dto(role)
+
+
+@router.delete(
+    "/roles/{role_id}",
+    summary="Delete a custom role (admin only)",
+)
+def delete_role(
+    role_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    actor: User = Depends(AdminOnly),
+):
+    role = db.execute(select(Role).where(Role.id == role_id)).scalars().first()
+    if not role:
+        raise HTTPException(status_code=404, detail="Role not found")
+        
+    system_roles = ["admin", "analyst", "compliance", "user"]
+    if role.name in system_roles:
+        raise HTTPException(
+            status_code=403,
+            detail=f"System-reserved role '{role.name}' cannot be deleted."
+        )
+        
+    assigned_users = db.execute(select(User).where(User.role == role.name)).scalars().first()
+    if assigned_users:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot delete role '{role.name}' because it is assigned to one or more staff members."
+        )
+        
+    log_audit(
+        db,
+        request=request,
+        actor=actor,
+        action=AuditAction.USER_ROLE_CHANGED,
+        entity_type="role",
+        entity_id=role.id,
+        before={"name": role.name, "permissions": [p.name for p in role.permissions]},
+    )
+    
+    role.permissions = []
+    db.delete(role)
+    db.commit()
+    return {"success": True, "message": f"Role '{role.name}' deleted successfully."}

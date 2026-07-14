@@ -31,3 +31,6 @@ scripts/data/
 .DS_Store
 .idea/
 .vscode/
+
+# Runtime state written by the adaptive retrainer (not source)
+app/risk_scoring/retrain_state.json

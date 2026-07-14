@@ -164,5 +164,30 @@ def verify_otp(
     return record
 
 
+def was_phone_verified(
+    db: Session,
+    *,
+    phone: str,
+    purpose: OtpPurpose = OtpPurpose.REGISTER,
+    within_seconds: int = 1800,
+) -> bool:
+    """True if a code for (phone, purpose) was successfully verified (consumed)
+    in the recent past. Used by passwordless signup, where the OTP is verified
+    before the account exists so the verify side-effect can't flag the user."""
+    phone_n = _normalize_phone(phone)
+    cutoff = datetime.now(timezone.utc) - timedelta(seconds=within_seconds)
+    rec = db.execute(
+        select(OtpCode)
+        .where(
+            OtpCode.phone == phone_n,
+            OtpCode.purpose == purpose,
+            OtpCode.consumed_at.isnot(None),
+            OtpCode.consumed_at >= cutoff,
+        )
+        .order_by(OtpCode.consumed_at.desc())
+    ).scalars().first()
+    return rec is not None
+
+
 def is_dev_environment() -> bool:
     return settings.environment.lower() in {"development", "dev", "local"}

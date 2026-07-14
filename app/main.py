@@ -84,6 +84,8 @@ DEV_COLUMN_PATCHES = [
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS registration_status VARCHAR(20) DEFAULT 'approved'",
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS rejection_reason VARCHAR(500)",
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS id_document_url VARCHAR(255)",
+    # Email is no longer required — mobile customers register with phone only.
+    "ALTER TABLE users ALTER COLUMN email DROP NOT NULL",
 ]
 
 

@@ -1,19 +1,19 @@
 """Real model retraining for the SafePay risk engine.
 
-Replaces the old stub. It:
   1. Builds labelled feature rows from REAL data — completed transactions joined
      to analyst feedback (FraudAlert.status REPORTED / AUTO_BLOCKED = fraud,
      CONFIRMED = legit, everything else = assumed legit).
-  2. If the real labelled set is too thin / single-class (the common case early
-     on), augments it with synthetic rows so a classifier can actually fit.
-  3. Trains a StandardScaler + LogisticRegression pipeline whose 6-feature input
-     matches app/services/ml_scorer.py:_features() exactly.
+  2. If the real labelled set is too thin / single-class, augments it with
+     synthetic rows so a classifier can actually fit.
+  3. Trains a StandardScaler + GradientBoostingClassifier pipeline whose 8-feature
+     input matches app/services/ml_scorer.py:_features() exactly.
   4. Saves a versioned artifact (risk_v{N}.joblib), promotes it to the active
      model path, and hot-reloads the scorer.
 
-Feature vector (kept in sync with ml_scorer._features()):
+Feature vector (kept in sync with ml_scorer._features() and
+scripts/seed_and_train.py:features_from_state):
   [amount, amount_ratio, num_transactions, is_new_recipient,
-   flagged_count, blocked_count]
+   flagged_count, blocked_count, is_night, max_amount_ratio]
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ import re
 import shutil
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Optional
 
@@ -102,10 +103,17 @@ def build_real_rows(db: Session) -> tuple[list[list[float]], list[int]]:
         num = float(p.num_transactions) if p else 0.0
         flagged = float(p.flagged_count) if p else 0.0
         blocked = float(p.blocked_count) if p else 0.0
+        max_amt = float(p.max_amount) if (p and p.max_amount) else 0.0
         recips = (p.common_recipients if p else {}) or {}
         amount = float(t.amount)
         ratio = amount / avg if avg > 0 else 0.0
         is_new = 1.0 if (t.kind == TransactionKind.SEND and _digits(t.recipient_phone) not in recips) else 0.0
+
+        # Time-of-day features from the stored transaction timestamp.
+        hour = t.created_at.astimezone(timezone.utc).hour if t.created_at else 12
+        is_night = 1.0 if 0 <= hour <= 5 else 0.0
+        max_amount_ratio = amount / max_amt if max_amt > 0 else 1.0
+
         # Label: explicit feedback wins; blocked txns are fraud; else legit.
         if t.id in label_map:
             label = label_map[t.id]
@@ -113,7 +121,7 @@ def build_real_rows(db: Session) -> tuple[list[list[float]], list[int]]:
             label = 1
         else:
             label = 0
-        X.append([amount, ratio, num, is_new, flagged, blocked])
+        X.append([amount, ratio, num, is_new, flagged, blocked, is_night, max_amount_ratio])
         y.append(label)
     return X, y
 
@@ -127,7 +135,7 @@ def synthesize_rows(n: int, *, seed: int = 42, fraud_rate: float = 0.4) -> tuple
     y: list[int] = []
     for _ in range(n):
         if rng.random() < fraud_rate:
-            # Fraud: large amount vs history, new recipient, sometimes prior flags.
+            # Fraud: large amount vs history, new recipient, often at night.
             mean = rng.choice([3000, 8000, 15000, 30000])
             amount = round(mean * rng.uniform(4, 12), -2)
             ratio = rng.uniform(4, 14)
@@ -135,6 +143,8 @@ def synthesize_rows(n: int, *, seed: int = 42, fraud_rate: float = 0.4) -> tuple
             is_new = 1.0 if rng.random() < 0.85 else 0.0
             flagged = float(rng.randint(0, 3))
             blocked = float(rng.randint(0, 2))
+            is_night = 1.0 if rng.random() < 0.70 else 0.0  # fraud skews to night
+            max_amount_ratio = rng.uniform(4, 14)
             label = 1
         else:
             mean = rng.choice([3000, 8000, 15000, 30000])
@@ -144,8 +154,10 @@ def synthesize_rows(n: int, *, seed: int = 42, fraud_rate: float = 0.4) -> tuple
             is_new = 1.0 if rng.random() < 0.15 else 0.0
             flagged = 0.0
             blocked = 0.0
+            is_night = 1.0 if rng.random() < 0.15 else 0.0
+            max_amount_ratio = rng.uniform(0.1, 1.5)
             label = 0
-        X.append([float(amount), float(ratio), num, is_new, flagged, blocked])
+        X.append([float(amount), float(ratio), num, is_new, flagged, blocked, is_night, max_amount_ratio])
         y.append(label)
     return X, y
 
@@ -154,11 +166,12 @@ def synthesize_rows(n: int, *, seed: int = 42, fraud_rate: float = 0.4) -> tuple
 def retrain(db: Session, *, triggered_by: str, version_counter: int) -> RetrainResult:
     import joblib
     import numpy as np
-    from sklearn.linear_model import LogisticRegression
-    from sklearn.metrics import roc_auc_score
+    from sklearn.ensemble import GradientBoostingClassifier
+    from sklearn.metrics import f1_score, precision_score, recall_score, roc_auc_score
     from sklearn.model_selection import train_test_split
     from sklearn.pipeline import make_pipeline
     from sklearn.preprocessing import StandardScaler
+    from sklearn.utils.class_weight import compute_sample_weight
 
     now = datetime.now(timezone.utc)
     X_real, y_real = build_real_rows(db)
@@ -180,9 +193,18 @@ def retrain(db: Session, *, triggered_by: str, version_counter: int) -> RetrainR
     Xn = np.array(X, dtype=float)
     yn = np.array(y, dtype=int)
 
+    # GradientBoosting: handles imbalanced fraud data much better than LR,
+    # while remaining lightweight (sklearn, no GPU, fast inference ~ms).
+    # max_depth=3 keeps trees shallow and inference fast.
     model = make_pipeline(
         StandardScaler(),
-        LogisticRegression(max_iter=1000, class_weight="balanced"),
+        GradientBoostingClassifier(
+            n_estimators=100,
+            max_depth=3,
+            learning_rate=0.1,
+            subsample=0.8,
+            random_state=42,
+        ),
     )
 
     metrics: dict = {}
@@ -191,14 +213,21 @@ def retrain(db: Session, *, triggered_by: str, version_counter: int) -> RetrainR
         X_tr, X_te, y_tr, y_te = train_test_split(
             Xn, yn, test_size=0.2, random_state=42, stratify=yn
         )
-        model.fit(X_tr, y_tr)
+        # Pass sample weights to handle class imbalance (GBM doesn't have class_weight).
+        sw = compute_sample_weight("balanced", y_tr)
+        model.fit(X_tr, y_tr, gradientboostingclassifier__sample_weight=sw)
         proba = model.predict_proba(X_te)[:, 1]
+        pred = (proba >= 0.5).astype(int)
         try:
             metrics["roc_auc"] = round(float(roc_auc_score(y_te, proba)), 4)
+            metrics["precision"] = round(float(precision_score(y_te, pred, zero_division=0)), 4)
+            metrics["recall"] = round(float(recall_score(y_te, pred, zero_division=0)), 4)
+            metrics["f1"] = round(float(f1_score(y_te, pred, zero_division=0)), 4)
         except ValueError:
             pass
         metrics["test_size"] = int(len(y_te))
-    model.fit(Xn, yn)  # final fit on everything
+    sw_all = compute_sample_weight("balanced", yn)
+    model.fit(Xn, yn, gradientboostingclassifier__sample_weight=sw_all)  # final fit on everything
 
     # Save versioned artifact + promote to the active path the scorer loads.
     active = Path(DEFAULT_MODEL_PATH)
@@ -206,7 +235,11 @@ def retrain(db: Session, *, triggered_by: str, version_counter: int) -> RetrainR
     version = f"v{version_counter}"
     versioned = active.parent / f"risk_{version}.joblib"
     joblib.dump(model, versioned)
-    shutil.copyfile(versioned, active)
+    # Promote to the active path the scorer loads. When the versioned name
+    # collides with the active path (e.g. v1 == DEFAULT_MODEL_PATH), the dump
+    # above already wrote the active file, so there is nothing to copy.
+    if versioned.resolve() != active.resolve():
+        shutil.copyfile(versioned, active)
 
     reloaded = reload_ml_scorer()
 
