@@ -27,6 +27,18 @@ from app.schemas.transaction import TransactionCreate
 from app.services.anomaly_detectors import RiskContext, Signal, run_all
 from app.services.behavioral import get_or_create_profile
 from app.services.ml_scorer import MLScorer, get_ml_scorer
+from app.services.scoring_config import (
+    evaluate_rules,
+    level_for,
+    load_scoring_config,
+)
+
+_LEVEL_BY_NAME = {
+    "low": AlertLevel.LOW,
+    "medium": AlertLevel.MEDIUM,
+    "high": AlertLevel.HIGH,
+    "blocked": AlertLevel.BLOCKED,
+}
 
 logger = logging.getLogger("safepay.risk")
 
@@ -118,8 +130,19 @@ def score(
     #    Never lets a verification failure break scoring.
     _attach_recipient_verification(db, txn, ctx)
 
-    # ── Phase 3: rule-based detectors
-    signals = run_all(txn, ctx)
+    # ── Admin-configurable scoring: thresholds, weights, detection rules ──
+    thresholds, weights = load_scoring_config(db)
+
+    # ── Phase 3: rule-based detectors, with admin-configured weights ─────
+    raw_signals = run_all(txn, ctx)
+    signals = [
+        Signal(s.code, s.label, int(weights.get(s.code, s.weight))) for s in raw_signals
+    ]
+
+    # ── Admin detection rules (block / flag / allow) ─────────────────────
+    rule_outcome = evaluate_rules(db, txn, user, now)
+    signals.extend(rule_outcome.signals)
+
     rule_score = Decimal(min(100, sum(s.weight for s in signals)))
 
     # ── Phase 4: ML blend (no-op until a model is trained)
@@ -138,7 +161,11 @@ def score(
             ).quantize(Decimal("1.00"))
             confidence = Decimal("88")  # higher when ML agrees
 
-    level = _level_for(final_score)
+    # A matched allow-rule (with no block-rule) whitelists the transaction.
+    if rule_outcome.allow and not rule_outcome.block:
+        final_score = Decimal("0")
+
+    level = _LEVEL_BY_NAME[level_for(final_score, thresholds)]
     summary = _summary_for(level)
 
     decision = RiskDecision(
