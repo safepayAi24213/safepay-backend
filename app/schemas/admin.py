@@ -44,6 +44,7 @@ class AdminUserDTO(BaseModel):
     full_name: str
     phone: Optional[str]
     role: str
+    avatar_url: Optional[str] = None
     registration_status: str
     rejection_reason: Optional[str] = None
     id_document_url: Optional[str] = None
