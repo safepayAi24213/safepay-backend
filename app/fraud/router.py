@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from app.auth.dependencies import get_current_user
 from app.database import SessionLocal, get_db
 from app.models.fraud_alert import AlertStatus, FraudAlert
+from app.models.transaction import Transaction
 from app.models.user import User
 from app.schemas.risk import (
     AlertRespondRequest,
@@ -65,8 +66,30 @@ def list_alerts(
         .where(FraudAlert.status == AlertStatus.PENDING)
     ).scalar_one()
 
+    # Attach the flagged transaction's details so each alert shows what it is
+    # about (amount + recipient), fetched in one batched query.
+    txn_ids = [i.transaction_id for i in items if i.transaction_id]
+    txn_map: dict[str, Transaction] = {}
+    if txn_ids:
+        txn_map = {
+            t.id: t
+            for t in db.execute(
+                select(Transaction).where(Transaction.id.in_(txn_ids))
+            ).scalars().all()
+        }
+
+    payload = []
+    for i in items:
+        dto = FraudAlertResponse.model_validate(i)
+        t = txn_map.get(i.transaction_id) if i.transaction_id else None
+        if t is not None:
+            dto.amount = t.amount
+            dto.recipient_name = t.recipient_name
+            dto.recipient_phone = t.recipient_phone
+        payload.append(dto)
+
     return FraudAlertListResponse(
-        items=[FraudAlertResponse.model_validate(i) for i in items],
+        items=payload,
         total=int(total or 0),
         pending_count=int(pending or 0),
     )

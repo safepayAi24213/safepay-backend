@@ -41,6 +41,11 @@ class FraudAlertResponse(BaseModel):
     status: AlertStatus
     created_at: datetime
     resolved_at: Optional[datetime]
+    # Details of the flagged transaction, so the alert can show what it is about
+    # (populated by the router; null for anomaly alerts with no transaction).
+    amount: Optional[Decimal] = None
+    recipient_name: Optional[str] = None
+    recipient_phone: Optional[str] = None
 
 
 class FraudAlertListResponse(BaseModel):
