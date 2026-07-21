@@ -1,12 +1,13 @@
 """Transaction business logic — validation, scoring, persistence, queries.
 
-Every send now flows through the risk engine:
-  - level=blocked  → 422 (no transaction stored, no money moved)
-  - level=high     → transaction stored as PENDING + alert raised (would
-                      require step-up MFA in a real deployment; we still
-                      complete it here so the demo can show downstream effects)
-  - level=medium   → transaction completed + alert raised
+Every send flows through the risk engine, but scoring never hard-stops a
+payment (monitor-and-alert policy):
+  - level=blocked  → completed + high-severity alert raised for review
+  - level=high     → completed + alert raised
+  - level=medium   → completed + alert raised
   - level=low      → completed silently
+Only the structural checks (invalid recipient, self-send, insufficient balance)
+reject a payment outright.
 """
 
 from __future__ import annotations
@@ -168,32 +169,41 @@ def create_transaction(
     # ── 2. Risk scoring ──────────────────────────────────────────────────
     decision = risk_score(db, sender, payload)
 
-    if decision.level == AlertLevel.BLOCKED:
+    # ── 2b. Blocklist carve-out — the one hard stop ──────────────────────
+    # Policy is monitor-and-alert (below), with a single exception: a recipient
+    # on the fraud blocklist is a *known* bad actor, not a soft signal, so we
+    # refuse outright. We gate on the signal itself, not the numeric score,
+    # because the ML blend can dilute even a blocklist hit below the block
+    # threshold — the intent to pay a flagged number must still be stopped.
+    if any(getattr(s, "code", None) == "blocklist" for s in decision.signals):
         mark_flagged(db, sender, blocked=True)
-        # Record the auto-block as an alert so analysts see it server-side.
-        alert = FraudAlert(
-            user_id=sender.id,
-            transaction_id=None,
-            level=decision.level,
-            score=decision.score,
-            confidence=decision.confidence,
-            signals=decision.to_dict_signals(),
-            summary=decision.summary,
-            status=AlertStatus.AUTO_BLOCKED,
+        db.add(
+            FraudAlert(
+                user_id=sender.id,
+                transaction_id=None,
+                level=decision.level,
+                score=decision.score,
+                confidence=decision.confidence,
+                signals=decision.to_dict_signals(),
+                summary=decision.summary,
+                status=AlertStatus.AUTO_BLOCKED,
+            )
         )
-        db.add(alert)
         db.commit()
         raise TransactionBlockedError(decision.summary, decision)
 
     # ── 3. Persist transaction ───────────────────────────────────────────
+    # Policy (monitor, don't block): the risk engine never hard-stops a payment.
+    # Any transaction that clears the structural checks above (valid recipient,
+    # sufficient balance, not self-send) completes and moves the money;
+    # medium/high/blocked instead raise an alert for the fraud team to review
+    # and for the customer to confirm. This favours customer experience over
+    # pre-emptive blocking — the tradeoff is that a flagged payment has already
+    # settled by the time it is reviewed.
     recipient_user = _find_recipient_user(db, sender, payload.recipient_phone)
 
-    status = (
-        TransactionStatus.PENDING
-        if decision.level == AlertLevel.HIGH
-        else TransactionStatus.COMPLETED
-    )
     now = datetime.now(timezone.utc)
+    status = TransactionStatus.COMPLETED
     txn = Transaction(
         sender_id=sender.id,
         kind=payload.kind,
@@ -207,7 +217,7 @@ def create_transaction(
         total=total,
         note=payload.note,
         status=status,
-        completed_at=now if status == TransactionStatus.COMPLETED else None,
+        completed_at=now,
         risk_score=decision.score,
         risk_level=decision.level.value,
         latitude=payload.latitude,
@@ -217,8 +227,8 @@ def create_transaction(
     db.commit()
     db.refresh(txn)
 
-    # ── 4. Raise an alert for medium/high ────────────────────────────────
-    if decision.level in (AlertLevel.MEDIUM, AlertLevel.HIGH):
+    # ── 4. Raise an alert for medium / high / blocked ────────────────────
+    if decision.level in (AlertLevel.MEDIUM, AlertLevel.HIGH, AlertLevel.BLOCKED):
         alert = FraudAlert(
             user_id=sender.id,
             transaction_id=txn.id,
@@ -230,7 +240,7 @@ def create_transaction(
             status=AlertStatus.PENDING,
         )
         db.add(alert)
-        mark_flagged(db, sender, blocked=False)
+        mark_flagged(db, sender, blocked=(decision.level == AlertLevel.BLOCKED))
         db.commit()
 
     # ── 5. Update behavioural profile + move the money ───────────────────
