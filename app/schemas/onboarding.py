@@ -7,9 +7,10 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.models.transaction import MoneySource
+from app.schemas.user import _validate_rw_phone
 
 
 class VerifyIdRequest(BaseModel):
@@ -42,8 +43,13 @@ class VerifyPinResponse(BaseModel):
 class LoginPinRequest(BaseModel):
     """Mobile primary login: phone number + transaction PIN."""
 
-    phone: str = Field(min_length=6, max_length=20)
+    phone: str = Field(min_length=10, max_length=10)
     pin: str = Field(min_length=4, max_length=6, pattern=r"^\d+$")
+
+    @field_validator("phone")
+    @classmethod
+    def validate_phone(cls, v: str) -> str:
+        return _validate_rw_phone(v)
 
 
 class LinkMoneyRequest(BaseModel):

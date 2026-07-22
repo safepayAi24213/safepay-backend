@@ -6,7 +6,7 @@ user) require role admin.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Optional
 
@@ -23,6 +23,7 @@ from app.models.fraud_alert import AlertStatus, FraudAlert
 from app.models.login_event import LoginEvent
 from app.models.transaction import Transaction, TransactionStatus
 from app.models.user import User, UserRole, RegistrationStatus, role_value
+from app.models.wallet import Wallet
 from app.models.role import Role, Permission
 from app.services.audit import log_audit
 from app.schemas.admin import (
@@ -1311,6 +1312,52 @@ def approve_user(
     db.commit()
     db.refresh(user)
     return _user_dto(user)
+
+
+@router.post(
+    "/users/credit-by-phone",
+    summary="Add money to a user's wallet by phone number (admin only)",
+)
+def credit_by_phone(
+    phone: str,
+    amount: Decimal = Decimal("5000"),
+    db: Session = Depends(get_db),
+    actor: User = Depends(AdminOnly),
+) -> dict:
+    user = db.query(User).filter(User.phone == phone.strip()).first()
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"No user found with phone {phone}",
+        )
+
+    wallets = db.execute(
+        select(Wallet).where(Wallet.user_id == user.id)
+    ).scalars().all()
+
+    if not wallets:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="This user has no linked wallet yet. Ask them to link a money account first.",
+        )
+
+    credited = []
+    for wallet in wallets:
+        wallet.balance += amount
+        credited.append({
+            "source": wallet.source.value,
+            "new_balance": float(wallet.balance),
+        })
+
+    db.commit()
+
+    return {
+        "phone": phone,
+        "full_name": user.full_name,
+        "amount_credited": float(amount),
+        "currency": "RWF",
+        "wallets": credited,
+    }
 
 
 @router.post(

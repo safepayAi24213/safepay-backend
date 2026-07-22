@@ -4,9 +4,21 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 from app.models.user import User, UserRole
+
+_RW_PHONE_RE = __import__("re").compile(r"^07[2-9]\d{7}$")
+
+
+def _validate_rw_phone(v: str) -> str:
+    v = v.strip().replace(" ", "")
+    if not _RW_PHONE_RE.match(v):
+        raise ValueError(
+            "Phone number must be exactly 10 digits and start with 07 "
+            "(e.g. 0781234567 for MTN or 0721234567 for Airtel)"
+        )
+    return v
 
 
 class UserBase(BaseModel):
@@ -21,8 +33,13 @@ class UserCreate(UserBase):
     Phone is the primary identifier and is required. Password is optional —
     mobile customers are passwordless and authenticate with a PIN."""
 
-    phone: str = Field(min_length=6, max_length=20)
+    phone: str = Field(min_length=10, max_length=10)
     password: str | None = Field(default=None, min_length=6, max_length=128)
+
+    @field_validator("phone")
+    @classmethod
+    def validate_phone(cls, v: str) -> str:
+        return _validate_rw_phone(v)
 
 
 class UserCreateAdmin(UserCreate):

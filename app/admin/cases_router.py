@@ -27,6 +27,45 @@ router = APIRouter()
 StaffAccess = require_role(UserRole.ANALYST, UserRole.ADMIN, UserRole.COMPLIANCE)
 AnalystOrAdmin = require_role(UserRole.ANALYST, UserRole.ADMIN)
 
+_ASSIGNABLE_ROLES = (UserRole.ANALYST, UserRole.ADMIN, UserRole.COMPLIANCE)
+_ACTIVE_STATUSES = (CaseStatus.OPEN, CaseStatus.UNDER_REVIEW, CaseStatus.ESCALATED)
+
+
+def _auto_assign(db: Session) -> Optional[str]:
+    """Return the active staff user id with the lowest open-case workload.
+
+    Counts only OPEN, UNDER_REVIEW, and ESCALATED cases per staff member.
+    Returns None if there are no active staff accounts at all.
+    """
+    # All active staff
+    staff = db.execute(
+        select(User.id).where(
+            User.role.in_(_ASSIGNABLE_ROLES),
+            User.is_active.is_(True),
+        )
+    ).scalars().all()
+
+    if not staff:
+        return None
+
+    # Count active cases already assigned to each staff member
+    workload_rows = db.execute(
+        select(CaseFile.assigned_to_id, func.count(CaseFile.id))
+        .where(
+            CaseFile.assigned_to_id.in_(staff),
+            CaseFile.status.in_(_ACTIVE_STATUSES),
+        )
+        .group_by(CaseFile.assigned_to_id)
+    ).all()
+
+    workload = {uid: count for uid, count in workload_rows}
+    # Staff with 0 cases won't appear in the query — fill them in
+    for uid in staff:
+        workload.setdefault(uid, 0)
+
+    # Pick the user with the minimum active case count
+    return min(workload, key=lambda uid: workload[uid])
+
 
 def _hydrate(db: Session, case: CaseFile) -> CaseDTO:
     """Attach denormalised user emails/names for display."""
@@ -168,13 +207,17 @@ def create_case(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="subject_user_id does not match any user",
         )
+    # Auto-assign to lightest-workload staff when no explicit assignee is given
+    assignee_id = payload.assigned_to_id or _auto_assign(db) or user.id
+    auto_assigned = payload.assigned_to_id is None
+
     case = CaseFile(
         subject_user_id=payload.subject_user_id,
         title=payload.title.strip(),
         summary=(payload.summary or "").strip() or None,
         priority=payload.priority,
         opened_by_id=user.id,
-        assigned_to_id=payload.assigned_to_id or user.id,
+        assigned_to_id=assignee_id,
         related_alert_id=payload.related_alert_id,
         related_transaction_id=payload.related_transaction_id,
         status=CaseStatus.OPEN,
@@ -193,6 +236,8 @@ def create_case(
             "priority": case.priority.value,
             "status": case.status.value,
             "subject_user_id": case.subject_user_id,
+            "assigned_to_id": case.assigned_to_id,
+            "auto_assigned": auto_assigned,
         },
         extra={"subject_email": subject.email},
     )
@@ -270,6 +315,103 @@ def update_case(
         after=after,
     )
 
+    db.commit()
+    db.refresh(case)
+    return _hydrate(db, case)
+
+
+# ---------------------------------------------------------------------------
+# Workload distribution — proves the auto-assignment is working
+# ---------------------------------------------------------------------------
+
+@router.get(
+    "/cases/workload",
+    summary="Show active case workload per staff member (proves auto-assignment)",
+)
+def staff_workload(
+    db: Session = Depends(get_db),
+    _: User = Depends(StaffAccess),
+) -> dict:
+    """Returns every active staff member with their open-case count.
+    The member with the lowest count is who the next auto-assigned case will go to.
+    """
+    staff = db.execute(
+        select(User.id, User.full_name, User.email, User.role).where(
+            User.role.in_(_ASSIGNABLE_ROLES),
+            User.is_active.is_(True),
+        )
+    ).all()
+
+    workload_rows = db.execute(
+        select(CaseFile.assigned_to_id, func.count(CaseFile.id))
+        .where(
+            CaseFile.assigned_to_id.in_([s.id for s in staff]),
+            CaseFile.status.in_(_ACTIVE_STATUSES),
+        )
+        .group_by(CaseFile.assigned_to_id)
+    ).all()
+
+    workload = {uid: count for uid, count in workload_rows}
+
+    members = []
+    for s in staff:
+        active = workload.get(s.id, 0)
+        members.append({
+            "id": s.id,
+            "full_name": s.full_name,
+            "email": s.email,
+            "role": s.role.value,
+            "active_cases": active,
+        })
+
+    members.sort(key=lambda m: m["active_cases"])
+    next_assignee = members[0] if members else None
+
+    return {
+        "staff": members,
+        "next_auto_assignee": next_assignee,
+        "note": "Cases are auto-assigned to the staff member with the fewest active cases.",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Re-assign a single case using the auto-assign algorithm
+# ---------------------------------------------------------------------------
+
+@router.post(
+    "/cases/{case_id}/reassign",
+    response_model=CaseDTO,
+    summary="Re-assign a case to the lightest-workload staff member",
+)
+def reassign_case(
+    case_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(AnalystOrAdmin),
+) -> CaseDTO:
+    case = db.get(CaseFile, case_id)
+    if not case:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Case not found")
+
+    previous_assignee = case.assigned_to_id
+    new_assignee = _auto_assign(db)
+    if not new_assignee:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="No active staff members available to assign this case.",
+        )
+
+    case.assigned_to_id = new_assignee
+    log_audit(
+        db,
+        request=request,
+        actor=user,
+        action=AuditAction.CASE_UPDATED,
+        entity_type="case",
+        entity_id=case.id,
+        before={"assigned_to_id": previous_assignee},
+        after={"assigned_to_id": new_assignee, "auto_assigned": True},
+    )
     db.commit()
     db.refresh(case)
     return _hydrate(db, case)

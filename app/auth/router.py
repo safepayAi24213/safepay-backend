@@ -5,6 +5,7 @@ plus the onboarding triplet (verify-id, pin, link-money).
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from decimal import Decimal
 import secrets
 import uuid
 from pathlib import Path
@@ -497,12 +498,18 @@ def link_money(
     db.add(account)
 
     # Ensure a wallet exists for this source so balance tracking has somewhere
-    # to land. Starts at 0 — funded by top-ups / received transfers in prod.
+    # to land. Balance starts at 0 — the RWF 5,000 welcome bonus is credited
+    # only after an admin approves the account (see admin/router.py approve_user).
     wallet_exists = db.execute(
         select(Wallet).where(Wallet.user_id == user.id).where(Wallet.source == payload.source)
     ).scalars().first()
     if not wallet_exists:
-        db.add(Wallet(user_id=user.id, source=payload.source, currency="RWF"))
+        db.add(Wallet(
+            user_id=user.id,
+            source=payload.source,
+            currency="RWF",
+            balance=Decimal("0"),
+        ))
 
     db.commit()
     db.refresh(account)
