@@ -13,6 +13,7 @@ care which one fired.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -97,10 +98,28 @@ def _attach_recipient_verification(db: Session, txn: TransactionCreate, ctx: Ris
         from app.schemas.recipient import RecipientVerificationRequest
         from app.services.recipient_verification import get_verification_service
 
+        # The send flow has no name field; when paying a non-contact the app
+        # fills recipient_name with the phone number itself. That is NOT a name
+        # the sender typed — comparing a phone number to a registered name
+        # always "mismatches" and would flag every first-time send. Only pass a
+        # genuine, different name so the name-match check is meaningful.
+        def _canon(s: str) -> str:
+            d = re.sub(r"\D", "", s or "")
+            if d.startswith("250"):
+                d = d[3:]
+            if len(d) == 10 and d.startswith("0"):
+                d = d[1:]
+            return d
+
+        entered = (txn.recipient_name or "").strip()
+        entered_canon = _canon(entered)
+        looks_like_phone = bool(entered_canon) and entered_canon == _canon(txn.recipient_phone or "")
+        name_entered = None if (not entered or looks_like_phone) else entered
+
         req = RecipientVerificationRequest(
             recipient_phone=txn.recipient_phone,
             source=txn.source,
-            name_entered=txn.recipient_name,
+            name_entered=name_entered,
         )
         result = get_verification_service().check(db, req)
         if result.status == VerificationStatus.UNREGISTERED:
